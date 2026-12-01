@@ -27,6 +27,25 @@ die() { echo "article: $*" >&2; exit 1; }
 remote() { ssh -o BatchMode=yes "$1" "cd /opt/itv && $2"; }
 json_field() { python3 -I -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
 
+# run_outcome <run-id>: waits for the run to finish and prints succeeded, failed or
+# "unconfirmed" (GitHub's API kept failing); tolerates transient API errors.
+run_outcome() {
+  local id=$1 errors=0 state
+  while (( errors < 6 )); do
+    if state=$(gh run view "$id" -R "$REPO" --json status,conclusion -q '"\(.status) \(.conclusion)"' 2>/dev/null); then
+      errors=0
+      case $state in
+        "completed success") echo succeeded; return ;;
+        completed*) echo failed; return ;;
+      esac
+    else
+      errors=$((errors + 1))
+    fi
+    sleep 15
+  done
+  echo "unconfirmed (GitHub's API kept failing; check the link)"
+}
+
 # resolve <NN|slug>: sets FILE and SLUG for an article in research/articles.
 resolve() {
   local want=${1:?article number or slug}
@@ -147,7 +166,10 @@ case "$cmd" in
 
   watch)
     id=${1:-$(gh run list -R "$REPO" --workflow "$WORKFLOW" --limit 1 --json databaseId -q '.[0].databaseId')}
-    gh run watch "$id" -R "$REPO" --exit-status >/dev/null && result=succeeded || result=failed
+    # gh run watch also exits non-zero when GitHub's API fails while it polls (e.g. HTTP 502),
+    # so on a non-zero exit ask for the run's real outcome before calling it failed.
+    if gh run watch "$id" -R "$REPO" --exit-status >/dev/null; then result=succeeded
+    else result=$(run_outcome "$id"); fi
     gh run view "$id" -R "$REPO" --log 2>/dev/null \
       | grep -E "staging: |post [0-9]+, |not on this site|-> [0-9]{3}|::error::" | sed -E 's/^.*Z //' || true
     echo "Run $id $result: https://github.com/$REPO/actions/runs/$id"
